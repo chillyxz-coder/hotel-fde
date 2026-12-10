@@ -1,0 +1,88 @@
+x-app: &app
+  build: .
+  environment:
+    DATABASE_URL: mysql+pymysql://hotel:${MYSQL_PASSWORD:-hotel_demo}@mysql/hotel
+    FINANCE_URL: mysql+pymysql://finance_reader:finance_demo@mysql/finance_mock
+    REDIS_URL: redis://redis:6379/0
+    JWT_SECRET: ${JWT_SECRET:-local-demo-change-this-secret-now}
+    MINIO_ENDPOINT: minio:9000
+    MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-hotelarchive}
+    MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-change-this-archive-secret}
+    DEMO_PASSWORD: ${DEMO_PASSWORD:-DemoPass123!}
+  depends_on:
+    mysql: {condition: service_healthy}
+    redis: {condition: service_started}
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_demo}
+      MYSQL_DATABASE: hotel
+      MYSQL_USER: hotel
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-hotel_demo}
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./scripts/finance.sql:/docker-entrypoint-initdb.d/finance.sql:ro
+    healthcheck:
+      # Wait for TCP and verify the same account and database used by Alembic.
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD="$$MYSQL_PASSWORD" mysql --protocol=TCP --host=mysql --port=3306
+          --connect-timeout=3 --user="$$MYSQL_USER" --database="$$MYSQL_DATABASE"
+          --execute="SELECT 1" --silent >/dev/null
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  minio:
+    image: minio/minio:RELEASE.2025-02-07T23-21-09
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-hotelarchive}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-change-this-archive-secret}
+    volumes:
+      - minio_data:/data
+  redis:
+    image: redis:7-alpine
+  migrate:
+    <<: *app
+    command: [alembic, upgrade, head]
+  api:
+    <<: *app
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_started}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  worker:
+    <<: *app
+    command: [celery, -A, app.worker.celery, worker, --loglevel=INFO, --concurrency=1]
+    depends_on:
+      api: {condition: service_healthy}
+  dispatcher:
+    <<: *app
+    command: [python, -m, app.worker]
+    depends_on:
+      api: {condition: service_healthy}
+  integration-scheduler:
+    <<: *app
+    command: [python, -m, app.integration.scheduler]
+    depends_on:
+      api: {condition: service_healthy}
+  mock-pms:
+    <<: *app
+    command: [uvicorn, app.mock:app, --host, 0.0.0.0, --port, '8090']
+  mock-erp:
+    <<: *app
+    command: [uvicorn, app.mock_erp:app, --host, 0.0.0.0, --port, "8091"]
+  web:
+    build: ./frontend
+    ports: ['127.0.0.1:8080:80']
+    depends_on:
+      api: {condition: service_healthy}
+volumes:
+  mysql_data:
+  minio_data:
